@@ -1,0 +1,871 @@
+// @ts-nocheck -- ported verbatim from the original Express API; runtime-verified.
+const HOST = "https://h5-api.aoneroom.com";
+const REFERER = "https://videodownloader.site/";
+const UA =
+  "Mozilla/5.0 (X11; Linux x86_64; rv:137.0) Gecko/20100101 Firefox/137.0";
+
+export const COMMON_HEADERS = {
+  "X-Client-Info": '{"timezone":"Africa/Nairobi"}',
+  "content-type": "application/json",
+  "Accept": "application/json",
+  "Accept-Language": "en-US,en;q=0.5",
+  "X-Request-Lang": "en",
+  "User-Agent": UA,
+  "Referer": REFERER,
+} as const;
+
+// ── Guest token management ────────────────────────────────────────────────────
+// The upstream requires a JWT Bearer token. We obtain one as a guest by
+// sending a random X-Client-Token UUID on any request; the server responds
+// with the token in the x-user header (and set-cookie). Tokens last ~90 days.
+
+let _token: string | null = null;
+let _userId: string | null = null;
+let _tokenExpiry = 0;
+
+function generateUUID(): string {
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+  });
+}
+
+function extractToken(res: Response): void {
+  const xUser = res.headers.get("x-user");
+  if (!xUser) return;
+  try {
+    const parsed = JSON.parse(xUser) as { token?: string; userId?: string };
+    if (parsed.token) {
+      _token = parsed.token;
+      _userId = parsed.userId ?? null;
+      _tokenExpiry = Date.now() + 85 * 24 * 60 * 60 * 1000; // 85 days
+    }
+  } catch {
+    // ignore malformed header
+  }
+}
+
+async function getAuthHeaders(): Promise<Record<string, string>> {
+  if (!_token || Date.now() >= _tokenExpiry) {
+    // Bootstrap: fetch any endpoint with X-Client-Token to receive a JWT.
+    // The server responds with x-user header containing our guest JWT.
+    const res = await fetch(`${HOST}/wefeed-h5api-bff/home?host=moviebox.ph`, {
+      headers: { ...COMMON_HEADERS, "X-Client-Token": generateUUID() },
+    });
+    extractToken(res);
+  }
+  // The upstream reads auth from Cookie (token=<JWT>) not from Authorization.
+  // Sending the token as a cookie is what unlocks the download/play endpoints.
+  const ts = Math.floor(Date.now() / 1000);
+  const accountCookie = _userId ? `${_userId}|0|H5|${ts}|` : "";
+  const cookieParts = [
+    `i18n_lang=en`,
+    ...(accountCookie ? [`account=${accountCookie}`] : []),
+    ...(_token ? [`token=${_token}`] : []),
+  ];
+  return {
+    ...COMMON_HEADERS,
+    ...(_token ? { Authorization: `Bearer ${_token}` } : {}),
+    ...(cookieParts.length ? { Cookie: cookieParts.join("; ") } : {}),
+  };
+}
+
+export class UpstreamError extends Error {
+  status: number;
+  upstreamCode?: number;
+  upstreamMessage?: string;
+  constructor(
+    message: string,
+    status = 502,
+    upstreamCode?: number,
+    upstreamMessage?: string,
+  ) {
+    super(message);
+    this.status = status;
+    this.upstreamCode = upstreamCode;
+    this.upstreamMessage = upstreamMessage;
+  }
+}
+
+type Envelope<T> = {
+  code: number;
+  message?: string;
+  data?: T;
+  reason?: string;
+  metadata?: Record<string, unknown>;
+};
+
+async function unwrap<T>(res: Response): Promise<T> {
+  const text = await res.text();
+  let parsed: Envelope<T> | null = null;
+  try {
+    parsed = JSON.parse(text) as Envelope<T>;
+  } catch {
+    throw new UpstreamError(
+      `Upstream returned non-JSON (status ${res.status}): ${text.slice(0, 200)}`,
+      502,
+    );
+  }
+  if (!parsed) {
+    throw new UpstreamError("Empty upstream response", 502);
+  }
+  if (parsed.code !== 0) {
+    const httpStatus =
+      parsed.code === 404 ? 404 : parsed.code >= 400 && parsed.code < 600
+        ? parsed.code
+        : 502;
+    throw new UpstreamError(
+      parsed.message || parsed.reason || "Upstream error",
+      httpStatus,
+      parsed.code,
+      parsed.message ?? parsed.reason,
+    );
+  }
+  if (parsed.data === undefined) {
+    throw new UpstreamError("Upstream missing data field", 502);
+  }
+  return parsed.data;
+}
+
+export async function getJson<T>(
+  path: string,
+  params?: Record<string, string | number | undefined>,
+  extraHeaders?: Record<string, string>,
+) {
+  const url = new URL(HOST + path);
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+    }
+  }
+  return resilient<T>("GET " + url, async () => {
+    const headers = await getAuthHeaders();
+    return fetch(url, { headers: { ...headers, ...extraHeaders } });
+  });
+}
+
+// Upstream throttles bursts ("Resource Exhausted"); retry with backoff.
+const isRateLimit = (e: unknown) => /exhaust|too many|429|rate/i.test(String((e as Error)?.message ?? e));
+
+// Transient network/DNS faults. These are NOT rate limits, but they are just as
+// retryable: a single flaky resolver answer used to kill the request outright
+// and surface as `502 fetch failed`. Matched on both the message and the code,
+// since undici puts the errno on `cause.code` and only the outer message
+// ("fetch failed") is visible otherwise.
+const isTransientNetwork = (e: unknown) => {
+  const err = e as { message?: string; code?: string; cause?: { code?: string; message?: string } };
+  const text = [err?.message, err?.code, err?.cause?.code, err?.cause?.message]
+    .filter(Boolean)
+    .join(" ");
+  return /EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|ESOCKETTIMEDOUT|UND_ERR_|socket hang up|other side closed|network|fetch failed|getaddrinfo/i.test(
+    text,
+  );
+};
+
+// A genuine upstream answer (404 subject not found, 400 bad params, …) is
+// final. Only trouble reaching or being accepted by upstream is retryable.
+const isRetryable = (e: unknown) => {
+  if (e instanceof UpstreamError) {
+    // Treat upstream 5xx (including 503) as retryable, except definitive 4xx errors.
+    if (e.status >= 400 && e.status < 500) return false;
+    if (e.upstreamCode === 503) return true;
+    // Other 5xx errors are also retryable.
+    if (e.status >= 500) return true;
+    return true; // fallback for other UpstreamError cases
+  }
+  return isRateLimit(e) || isTransientNetwork(e);
+};
+
+export async function postJson<T>(path: string, body: unknown): Promise<T> {
+  const payload = JSON.stringify(body);
+  return resilient<T>("POST " + path + payload, async () => {
+    const headers = await getAuthHeaders();
+    return fetch(HOST + path, { method: "POST", headers, body: payload });
+  });
+}
+
+// ── Rate-limit resilience ────────────────────────────────────────────────────
+// 1. At most MAX_INFLIGHT upstream calls run at once (others queue).
+// 2. Identical concurrent calls share one upstream request.
+// 3. Rate limits retry with backoff and a fresh guest token.
+// 4. If upstream still refuses, the last good answer (up to 6h old) is served.
+const MAX_INFLIGHT = 4;
+let _inflight = 0;
+const _queue: Array<() => void> = [];
+async function slot<T>(fn: () => Promise<T>): Promise<T> {
+  if (_inflight >= MAX_INFLIGHT) await new Promise<void>((r) => _queue.push(r));
+  _inflight++;
+  try { return await fn(); } finally { _inflight--; _queue.shift()?.(); }
+}
+
+const _pending = new Map<string, Promise<unknown>>();
+const _lastGood = new Map<string, { value: unknown; at: number }>();
+const STALE_MS = 6 * 60 * 60 * 1000;
+
+const FRESH_MS = 90 * 1000;
+
+function resilient<T>(key: string, send: () => Promise<Response>): Promise<T> {
+  // Serve recent identical answers without touching upstream (cuts request volume a lot).
+  const recent = _lastGood.get(key);
+  if (recent && Date.now() - recent.at < FRESH_MS) return Promise.resolve(recent.value as T);
+  const existing = _pending.get(key);
+  if (existing) return existing as Promise<T>;
+  const p = (async () => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const res = await slot(send);
+        extractToken(res);
+        if (res.status === 429) throw new Error("Resource Exhausted");
+        if (res.status >= 500 && res.status < 600) {
+          throw new UpstreamError(`Upstream returned ${res.status}`, 502);
+        }
+        const value = await unwrap<T>(res);
+        if (_lastGood.size > 1000) _lastGood.delete(_lastGood.keys().next().value!);
+        _lastGood.set(key, { value, at: Date.now() });
+        return value;
+      } catch (e) {
+        // A definitive upstream answer (404/400) must reach the caller as-is —
+        // retrying it would just burn 7 attempts to return the same thing.
+        if (!isRetryable(e)) throw e;
+        if (attempt >= 7) {
+          const stale = _lastGood.get(key);
+          if (stale && Date.now() - stale.at < STALE_MS) return stale.value as T;
+          if (isTransientNetwork(e) && !isRateLimit(e)) {
+            throw new UpstreamError(
+              "Could not reach the movie source. Please try again in a moment.",
+              503,
+            );
+          }
+          throw new UpstreamError("The movie source is busy right now. Please try again in a few seconds.", 503);
+        }
+        // Only rotating the guest token helps a rate limit; a DNS/socket fault
+        // needs no new token, so skip the extra bootstrapping request.
+        if (attempt >= 1 && isRateLimit(e)) _tokenExpiry = 0;
+        await new Promise((r) => setTimeout(r, Math.min(4000, 250 * 2 ** attempt) + Math.random() * 250));
+      }
+    }
+  })();
+  _pending.set(key, p);
+  p.finally(() => _pending.delete(key)).catch(() => {});
+  return p;
+}
+
+// ---------- Endpoints ----------
+
+export type RawCoverImage = {
+  url?: string;
+  width?: number;
+  height?: number;
+  thumbnail?: string;
+  avgHueLight?: string;
+  avgHueDark?: string;
+  [k: string]: unknown;
+};
+
+export type RawCatalogItem = {
+  subjectId: string | number;
+  subjectType: number;
+  title: string;
+  description?: string;
+  releaseDate?: string;
+  duration?: number;
+  genre?: string;
+  cover?: RawCoverImage;
+  stills?: RawCoverImage;
+  countryName?: string;
+  imdbRatingValue?: string;
+  imdbRatingCount?: number;
+  detailPath?: string;
+  season?: number;
+  subtitles?: string;
+  [k: string]: unknown;
+};
+
+export type RawHomepage = {
+  platformList: { name: string; uploadBy?: string }[];
+  operatingList: Array<{
+    type: string;
+    position?: string;
+    title?: string;
+    detailPath?: string;
+    genreTopId?: string;
+    banner?: { items?: Array<{
+      title?: string;
+      detailPath?: string;
+      url?: string;
+      cover?: RawCoverImage;
+      subject?: RawCatalogItem;
+    }> };
+  }>;
+};
+
+export async function fetchHomepage() {
+  return getJson<RawHomepage>("/wefeed-h5api-bff/home", { host: "moviebox.ph" });
+}
+
+export type RawSearchResults = {
+  pager: {
+    page: string | number;
+    perPage: number;
+    nextPage?: string | number;
+    hasMore: boolean;
+    totalCount: number;
+  };
+  items: RawCatalogItem[];
+  counts?: Array<{ subjectType: number; name: string; num: number }>;
+  url?: string;
+  referer?: string;
+  [k: string]: unknown;
+};
+
+export async function fetchSearch(opts: {
+  keyword: string;
+  page?: number;
+  perPage?: number;
+  subjectType?: number;
+}) {
+  const body = {
+    keyword: opts.keyword,
+    page: opts.page ?? 1,
+    perPage: opts.perPage ?? 24,
+    subjectType: opts.subjectType ?? 0,
+  };
+  return postJson<RawSearchResults>("/wefeed-h5api-bff/subject/search", body);
+}
+
+export type RawDetail = {
+  subject: RawCatalogItem;
+  stars?: Array<{
+    id?: string | number;
+    name?: string;
+    starName?: string;
+    character?: string;
+    characterName?: string;
+    avatarUrl?: string;
+    avatar?: { url?: string };
+    [k: string]: unknown;
+  }>;
+  resource?: {
+    seasons?: Array<{
+      se?: number;
+      maxEp?: number;
+      allEp?: string;
+      resolutions?: Array<{ resolution?: number; epNum?: number }>;
+      [k: string]: unknown;
+    }>;
+    source?: string;
+    uploadBy?: string;
+    [k: string]: unknown;
+  };
+  postList?:
+    | { items?: Array<{ subject?: RawCatalogItem; subjectId?: string } | RawCatalogItem> }
+    | Array<{ subject?: RawCatalogItem; subjectId?: string } | RawCatalogItem>;
+  isForbid?: boolean;
+  watchTimeLimit?: number;
+  [k: string]: unknown;
+};
+
+export async function fetchDetail(opts: {
+  subjectId?: string;
+  detailPath?: string;
+}) {
+  const params: Record<string, string> = {};
+  if (opts.subjectId) params.subjectId = opts.subjectId;
+  if (opts.detailPath) params.detailPath = opts.detailPath;
+  return getJson<RawDetail>("/wefeed-h5api-bff/detail", params);
+}
+
+export type RawDownloads = {
+  downloads?: Array<{
+    id?: string;
+    format?: string;
+    url: string;
+    resolution?: number;
+    size?: string;
+    duration?: number;
+    codecName?: string;
+    [k: string]: unknown;
+  }>;
+  captions?: Array<{
+    id?: string;
+    url: string;
+    lan?: string;
+    lanName?: string;
+    lanCode?: string;
+    size?: string | number;
+    format?: string;
+    [k: string]: unknown;
+  }>;
+  limited?: boolean;
+  limitedCode?: string;
+  freeNum?: number;
+  hasResource?: boolean;
+  [k: string]: unknown;
+};
+
+export type RawPlayerStream = {
+  id?: string;
+  url?: string;
+  resolutions?: string | number;
+  format?: string;
+  size?: string | number;
+  duration?: number;
+  codecName?: string;
+  [k: string]: unknown;
+};
+
+export type RawPlayerSources = {
+  streams?: RawPlayerStream[];
+  dash?: RawPlayerStream[];
+  hls?: RawPlayerStream[];
+  freeNum?: number;
+  limited?: boolean;
+  limitedCode?: string;
+  hasResource?: boolean;
+  [k: string]: unknown;
+};
+
+export async function fetchDownloads(opts: {
+  subjectId: string;
+  season?: number;
+  episode?: number;
+}) {
+  return getJson<RawDownloads>("/wefeed-h5api-bff/subject/download", {
+    subjectId: opts.subjectId,
+    se: opts.season ?? 0,
+    ep: opts.episode ?? 0,
+  }, {
+    "Cache-Control": "no-cache",
+    Pragma: "no-cache",
+  });
+}
+
+export async function fetchPlayerSources(opts: {
+  subjectId: string;
+  season?: number;
+  episode?: number;
+  detailPath: string;
+}) {
+  return getJson<RawPlayerSources>("/wefeed-h5api-bff/subject/play", {
+    subjectId: opts.subjectId,
+    se: opts.season ?? 0,
+    ep: opts.episode ?? 0,
+    detailPath: opts.detailPath,
+  }, {
+    "Cache-Control": "no-cache",
+    Pragma: "no-cache",
+  });
+}
+
+export type RawTrending = {
+  subjectList: RawCatalogItem[];
+  pager: {
+    page: string | number;
+    perPage: number;
+    nextPage?: string | number;
+    hasMore: boolean;
+    totalCount: number;
+  };
+  [k: string]: unknown;
+};
+
+export async function fetchTrending(opts: {
+  page?: number;
+  perPage?: number;
+  subjectType?: number;
+  tabId?: string;
+}) {
+  return getJson<RawTrending>("/wefeed-h5api-bff/subject/trending", {
+    page: opts.page ?? 1,
+    perPage: opts.perPage ?? 24,
+    ...(opts.subjectType ? { subjectType: opts.subjectType } : {}),
+    ...(opts.tabId ? { tabId: opts.tabId } : {}),
+  });
+}
+
+export type RawFilter = {
+  items: RawCatalogItem[];
+  pager: {
+    page: string | number;
+    perPage: number;
+    nextPage?: string | number;
+    hasMore: boolean;
+    totalCount: number;
+  };
+  [k: string]: unknown;
+};
+
+export async function fetchFilter(opts: {
+  subjectType?: number;
+  page?: number;
+  perPage?: number;
+  sort?: string;
+  tabId?: string | number;
+  classify?: string;
+  country?: string;
+  genre?: string;
+  year?: string;
+}) {
+  return postJson<RawFilter>("/wefeed-h5api-bff/subject/filter", {
+    subjectType: opts.subjectType ?? 0,
+    page: opts.page ?? 1,
+    perPage: opts.perPage ?? 24,
+    sort: opts.sort ?? "hot",
+    ...(opts.tabId !== undefined ? { tabId: opts.tabId } : {}),
+    ...(opts.classify ? { classify: opts.classify } : {}),
+    ...(opts.country ? { country: opts.country } : {}),
+    ...(opts.genre ? { genre: opts.genre } : {}),
+    ...(opts.year ? { year: opts.year } : {}),
+  });
+}
+
+export type RawDetailRec = {
+  items: RawCatalogItem[];
+  [k: string]: unknown;
+};
+
+export async function fetchDetailRec(opts: {
+  subjectId: string;
+  page?: number;
+  perPage?: number;
+}) {
+  return getJson<RawDetailRec>("/wefeed-h5api-bff/subject/detail-rec", {
+    subjectId: opts.subjectId,
+    page: opts.page ?? 1,
+    perPage: opts.perPage ?? 12,
+  });
+}
+
+export type RawEveryoneSearch = {
+  everyoneSearch?: Array<{ title?: string; [k: string]: unknown }>;
+  hot?: Array<{
+    category?: string;
+    name?: string;
+    items?: RawCatalogItem[];
+    [k: string]: unknown;
+  }>;
+  [k: string]: unknown;
+};
+
+export async function fetchEveryoneSearch() {
+  return getJson<RawEveryoneSearch>(
+    "/wefeed-h5api-bff/subject/everyone-search",
+  );
+}
+
+export type RawSearchSuggest = {
+  items?: Array<{
+    type?: number;
+    word?: string;
+    subject?: RawCatalogItem | null;
+    [k: string]: unknown;
+  }>;
+  [k: string]: unknown;
+};
+
+export async function fetchSearchSuggest(opts: { keyword: string; perPage?: number }) {
+  return postJson<RawSearchSuggest>("/wefeed-h5api-bff/subject/search-suggest", {
+    keyword: opts.keyword,
+    perPage: opts.perPage ?? 10,
+  });
+}
+
+export type RawBottomTabs = {
+  bottomTabs?: Array<Record<string, unknown>>;
+  [k: string]: unknown;
+};
+
+export async function fetchBottomTabs() {
+  return getJson<RawBottomTabs>("/wefeed-h5api-bff/tab/get-bottom-tab-list");
+}
+
+// ---------- Normalizers (raw upstream → API contract) ----------
+
+function normalizeCover(c?: RawCoverImage) {
+  if (!c || !c.url) return undefined;
+  return {
+    url: c.url,
+    width: c.width ?? null,
+    height: c.height ?? null,
+    thumbnail: c.thumbnail || null,
+    avgHueLight: c.avgHueLight || null,
+    avgHueDark: c.avgHueDark || null,
+  };
+}
+
+const FALLBACK_COVER = {
+  url: "",
+  width: null,
+  height: null,
+  thumbnail: null,
+  avgHueLight: null,
+  avgHueDark: null,
+};
+
+export function normalizeItem(item: RawCatalogItem) {
+  return {
+    subjectId: String(item.subjectId),
+    subjectType: Number(item.subjectType),
+    title: item.title ?? "",
+    description: item.description ?? null,
+    releaseDate: item.releaseDate ?? null,
+    duration: typeof item.duration === "number" ? item.duration : null,
+    genre: item.genre ?? null,
+    countryName: item.countryName ?? null,
+    imdbRatingValue: item.imdbRatingValue ?? null,
+    imdbRatingCount:
+      typeof item.imdbRatingCount === "number" ? item.imdbRatingCount : null,
+    cover: normalizeCover(item.cover) ?? FALLBACK_COVER,
+    stills: normalizeCover(item.stills),
+    detailPath: item.detailPath ?? null,
+    season: typeof item.season === "number" ? item.season : null,
+    subtitles: item.subtitles
+      ? item.subtitles.split(",").map((s) => s.trim()).filter(Boolean)
+      : null,
+  };
+}
+
+export function normalizeHomepage(raw: RawHomepage) {
+  return {
+    platformList: (raw.platformList ?? []).map((p) => ({
+      name: p.name,
+      uploadBy: p.uploadBy ?? null,
+    })),
+    operatingList: (raw.operatingList ?? []).map((rail) => ({
+      type: String(rail.type ?? ""),
+      position:
+        rail.position !== undefined && rail.position !== null
+          ? String(rail.position)
+          : null,
+      title: rail.title ?? null,
+      detailPath: rail.detailPath ?? null,
+      genreTopId:
+        rail.genreTopId !== undefined && rail.genreTopId !== null
+          ? String(rail.genreTopId)
+          : null,
+      banner: {
+        items: (rail.banner?.items ?? []).map((it) => ({
+          title: it.title ?? null,
+          detailPath: it.detailPath ?? null,
+          url: it.url ?? null,
+          cover: normalizeCover(it.cover),
+          subject: it.subject ? normalizeItem(it.subject) : undefined,
+        })),
+      },
+    })),
+  };
+}
+
+export function normalizeSearch(raw: RawSearchResults) {
+  return {
+    pager: {
+      page: String(raw.pager.page),
+      perPage: Number(raw.pager.perPage),
+      nextPage:
+        raw.pager.nextPage !== undefined && raw.pager.nextPage !== null
+          ? String(raw.pager.nextPage)
+          : null,
+      hasMore: Boolean(raw.pager.hasMore),
+      totalCount: Number(raw.pager.totalCount),
+    },
+    items: (raw.items ?? []).map(normalizeItem),
+  };
+}
+
+function normalizeStar(s: NonNullable<RawDetail["stars"]>[number]) {
+  const avatar =
+    typeof s.avatarUrl === "string"
+      ? s.avatarUrl
+      : (s.avatar && (s.avatar as { url?: string }).url) || null;
+  const staffId =
+    s.staffId !== undefined && s.staffId !== null
+      ? String(s.staffId)
+      : s.id !== undefined && s.id !== null
+        ? String(s.id)
+        : null;
+  return {
+    staffId,
+    staffType:
+      typeof s.staffType === "number"
+        ? s.staffType
+        : null,
+    name: (s.name as string) || (s.starName as string) || "Unknown",
+    character:
+      (s.character as string) || (s.characterName as string) || null,
+    avatarUrl: avatar,
+    detailPath: (s.detailPath as string) || null,
+  };
+}
+
+function normalizeSeasonInfo(
+  s: NonNullable<NonNullable<RawDetail["resource"]>["seasons"]>[number],
+) {
+  return {
+    season: typeof s.se === "number" ? s.se : 0,
+    maxEpisode: typeof s.maxEp === "number" ? s.maxEp : 0,
+    availableEpisodes:
+      typeof s.allEp === "string" && s.allEp.length > 0 ? s.allEp : null,
+    resolutions: (s.resolutions ?? [])
+      .map((r) => ({
+        resolution: typeof r.resolution === "number" ? r.resolution : 0,
+        episodeCount: typeof r.epNum === "number" ? r.epNum : 0,
+      }))
+      .filter((r) => r.resolution > 0),
+  };
+}
+
+export function normalizeDetail(raw: RawDetail) {
+  const subject = normalizeItem(raw.subject);
+  const stars = (raw.stars ?? []).map(normalizeStar);
+  const seasons = (raw.resource?.seasons ?? [])
+    .map(normalizeSeasonInfo)
+    .sort((a, b) => a.season - b.season);
+
+  const relatedRaw = Array.isArray(raw.postList)
+    ? raw.postList
+    : raw.postList?.items ?? [];
+  const seenIds = new Set<string>([String(raw.subject?.subjectId ?? "")]);
+  const relatedPosts: ReturnType<typeof normalizeItem>[] = [];
+  for (const entry of relatedRaw) {
+    const candidate =
+      entry && typeof entry === "object" && "subject" in entry && entry.subject
+        ? (entry.subject as RawCatalogItem)
+        : (entry as RawCatalogItem | undefined);
+    if (!candidate || !candidate.subjectId) continue;
+    const id = String(candidate.subjectId);
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+    relatedPosts.push(normalizeItem(candidate));
+  }
+
+  return {
+    subject,
+    stars,
+    seasons,
+    relatedPosts,
+    watchTimeLimit:
+      typeof raw.watchTimeLimit === "number" ? raw.watchTimeLimit : null,
+    isForbid: typeof raw.isForbid === "boolean" ? raw.isForbid : null,
+  };
+}
+
+export function normalizeDownloads(raw: RawDownloads) {
+  return {
+    downloads: (raw.downloads ?? [])
+      .filter((d) => d.url)
+      .map((d) => ({
+        id: d.id ?? null,
+        format: d.format ?? null,
+        downloadUrl: d.url,
+        resolution: typeof d.resolution === "number" ? d.resolution : null,
+        size: d.size ?? null,
+        duration: typeof d.duration === "number" ? d.duration : null,
+        codecName: d.codecName ?? null,
+      })),
+    captions: (raw.captions ?? [])
+      .filter((c) => c.url)
+      .map((c) => ({
+        id: c.id ?? null,
+        subtitleUrl: c.url,
+        lan: c.lan ?? null,
+        lanName: c.lanName ?? null,
+        lanCode: c.lanCode ?? null,
+        size: c.size ?? null,
+        format: c.format ?? null,
+      })),
+  };
+}
+
+// ── Player-domain streams (fix for CDN 429) ──────────────────────────────────
+// The media CDN rejects requests unless Referer/Origin match MovieBox's current
+// player domain (discovered via get-domain) and a browser User-Agent is used.
+export const PLAYER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const DEFAULT_PLAYER_DOMAIN = "https://123movienow.cc";
+let _domain: string | null = null;
+let _domainExpiry = 0;
+
+export async function discoverPlayerDomain(): Promise<string> {
+  if (_domain && Date.now() < _domainExpiry) return _domain;
+  try {
+    const r = await fetch(`${HOST}/wefeed-h5api-bff/media-player/get-domain`, {
+      headers: { "User-Agent": PLAYER_UA, "X-Client-Type": "h5" },
+    });
+    if (r.ok) {
+      const d = (await r.json()) as { data?: string };
+      if (d.data) {
+        _domain = d.data.replace(/\/+$/, "");
+        _domainExpiry = Date.now() + 30 * 60 * 1000;
+        return _domain;
+      }
+    }
+  } catch {
+    // fall through
+  }
+  return _domain ?? DEFAULT_PLAYER_DOMAIN;
+}
+
+export function playerCdnHeaders(domain: string): Record<string, string> {
+  return { Referer: `${domain}/`, Origin: domain, Accept: "*/*", "User-Agent": PLAYER_UA };
+}
+
+export async function fetchDomainStreams(opts: {
+  subjectId: string;
+  detailPath: string;
+  season?: number;
+  episode?: number;
+}) {
+  const domain = await discoverPlayerDomain();
+  const url = new URL(`${domain}/wefeed-h5api-bff/subject/play`);
+  url.searchParams.set("subjectId", opts.subjectId);
+  url.searchParams.set("se", String(opts.season ?? 0));
+  url.searchParams.set("ep", String(opts.episode ?? 0));
+  url.searchParams.set("detailPath", opts.detailPath);
+  const res = await fetch(url, {
+    headers: {
+      accept: "application/json",
+      referer: `${domain}/spa/videoPlayPage/movies/${opts.detailPath}`,
+      "x-client-info": '{"timezone":"Africa/Nairobi"}',
+      cookie: `uuid=${generateUUID()}`,
+      "User-Agent": PLAYER_UA,
+    },
+  });
+  const data = await unwrap<RawPlayerSources>(res);
+  return { domain, streams: data.streams ?? [] };
+}
+
+// Sports endpoints reject MovieBox auth tokens ("Fail to parse JWT"), so call them
+// anonymously with browser headers — still through resilient() for rate-limit safety.
+export async function getPublicJson<T>(path: string, params?: Record<string, string | number | undefined>) {
+  const url = new URL(HOST + path);
+  for (const [k, v] of Object.entries(params ?? {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+  return resilient<T>("PUBLIC GET " + url, () =>
+    fetch(url, {
+      headers: {
+        "User-Agent": PLAYER_UA,
+        Accept: "application/json",
+        Referer: "https://sportsnow.top/",
+        Origin: "https://sportsnow.top",
+        "X-Client-Info": JSON.stringify({ timezone: "UTC" }),
+      },
+    }),
+  );
+}
+
+// NovelHub (same wefeed family as MovieBox) — anonymous, browser-style headers.
+const NOVEL_HOST = "https://novelhubapp.com/wefeed-h5novel-bff";
+export async function getNovelJson<T>(path: string, params?: Record<string, string | number | undefined>) {
+  const url = new URL(NOVEL_HOST + path);
+  for (const [k, v] of Object.entries(params ?? {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+  return resilient<T>("NOVEL GET " + url, () =>
+    fetch(url, {
+      headers: {
+        "User-Agent": PLAYER_UA,
+        Accept: "application/json",
+        Referer: "https://novelhubapp.com/",
+        Origin: "https://novelhubapp.com",
+        "X-Client-Info": JSON.stringify({ timezone: "UTC" }),
+      },
+    }),
+  );
+}

@@ -1,0 +1,28 @@
+kind = "web"
+previewPath = "/"
+title = "ECOWSCO MOVIES API"
+description = "The imported ECOWSCO movie, TV, music and novel API, with interactive endpoint documentation and live request tools."
+version = "1.0.0"
+id = "artifacts/ecowsco"
+router = "path"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 18484
+
+[services.development]
+run = "pnpm --filter @workspace/ecowsco run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/ecowsco", "run", "build" ]
+serve = "static"
+publicDir = "artifacts/ecowsco/dist/public"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "18484"
+BASE_PATH = "/"
